@@ -31,6 +31,8 @@ log = logging.getLogger("bridge")
 def load_config(path: str) -> dict:
     with open(path, "r", encoding="utf-8") as f:
         cfg = yaml.safe_load(f)
+    if not isinstance(cfg, dict):
+        raise SystemExit(f"config file {path} is empty or not a mapping")
     # Basic validation
     for key in ("matrix", "viber", "bridge"):
         if key not in cfg:
@@ -69,6 +71,9 @@ class Bridge:
         # a user command like !addchat racing against the poll loop both
         # try to drive Viber's UI at once and neither succeeds.
         self._viber_lock = asyncio.Lock()
+        # How often the poll loop re-reads bridge.poll_enabled, so that
+        # `!poll on` / `!poll off` take effect without a restart.
+        self._poll_check_seconds = 5.0
 
     # ---- Startup -----------------------------------------------------
     async def start(self):
@@ -122,26 +127,36 @@ class Bridge:
     async def _viber_loop(self):
         # Polling is OPT-IN and OFF by default because each poll navigates
         # to every mapped chat in Viber — that steals focus from the user.
-        # Set bridge.poll_enabled: true in config.yaml to enable.
-        # Minimum 30s interval to avoid focus-thrashing.
-        if not self.cfg["bridge"].get("poll_enabled", False):
-            log.info("poll loop disabled (set bridge.poll_enabled: true to enable)")
-            while not self._stop.is_set():
-                await asyncio.sleep(60)
-            return
-        interval = max(int(self.cfg["bridge"].get("poll_interval_seconds", 60)), 30)
-        log.info("poll loop enabled, interval=%ds", interval)
+        # Set bridge.poll_enabled: true in config.yaml, or run `!poll on`.
+        # The flag is re-read every few seconds so the runtime toggle works
+        # in both directions. Minimum 30s interval to avoid focus-thrashing.
+        loop = asyncio.get_running_loop()
+        next_scan = 0.0
+        was_enabled = None
         while not self._stop.is_set():
+            enabled = bool(self.cfg["bridge"].get("poll_enabled", False))
+            interval = max(int(self.cfg["bridge"].get("poll_interval_seconds", 60)), 30)
+            if enabled != was_enabled:
+                if enabled:
+                    log.info("poll loop enabled, interval=%ds", interval)
+                else:
+                    log.info("poll loop disabled (set bridge.poll_enabled: true "
+                             "or run !poll on to enable)")
+                was_enabled = enabled
+            if not enabled:
+                next_scan = 0.0
+            elif loop.time() >= next_scan:
+                try:
+                    async with self._viber_lock:
+                        await self._scan_viber()
+                except ViberError as e:
+                    log.warning("viber error: %s — will retry", e)
+                    self.viber.window = None
+                except Exception:
+                    log.exception("viber loop error")
+                next_scan = loop.time() + interval
             try:
-                async with self._viber_lock:
-                    await self._scan_viber()
-            except ViberError as e:
-                log.warning("viber error: %s — will retry", e)
-                self.viber.window = None
-            except Exception:
-                log.exception("viber loop error")
-            try:
-                await asyncio.wait_for(self._stop.wait(), timeout=interval)
+                await asyncio.wait_for(self._stop.wait(), timeout=self._poll_check_seconds)
             except asyncio.TimeoutError:
                 pass
 
@@ -155,7 +170,7 @@ class Bridge:
         """
         if self.viber.window is None:
             try:
-                self.viber.attach()
+                await asyncio.to_thread(self.viber.attach)
             except ViberError:
                 return
 
@@ -165,7 +180,11 @@ class Bridge:
         limit = self.cfg["bridge"].get("max_backfill_per_chat", 5)
         for viber_name, room_id in mappings:
             try:
-                messages = self.viber.read_new_messages(viber_name, limit=limit)
+                # UI automation blocks for seconds per chat; run it in a
+                # worker thread so the Matrix sync loop keeps running.
+                messages = await asyncio.to_thread(
+                    self.viber.read_new_messages, viber_name, limit
+                )
             except Exception:
                 log.exception("reading %r failed", viber_name)
                 continue

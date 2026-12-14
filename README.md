@@ -66,7 +66,7 @@
 1. **Pair chats first, with polling OFF.** Open Viber manually so it's focused, then in the control room run `!addchat <name>` for each contact or group you want to bridge. If `!addchat` misbehaves for a given contact, open that chat manually in Viber and run `!pairhere <name>` instead — it's the most reliable path because you pick the chat, the bridge just reads what's open.
 2. **Turn polling on only after chats are paired** — `!poll on` in the control room. Polling navigates to every paired chat each cycle (minimum 30 s) and **steals Viber focus** while it does so. With no pairings, there's nothing to poll. Enabling it before pairing chats only adds noise.
 3. Matrix → Viber send works regardless of `!poll` state, because it's event-driven off your Matrix message.
-4. Incoming Viber → Matrix needs `!poll on`, OR you can run `!readhere` manually while a chat is open to flush its recent messages into the paired Matrix room.
+4. Incoming Viber → Matrix needs `!poll on`. `!readhere` only lists the open chat's recent messages in the control room; it doesn't post them to the paired room.
 
 `!poll status` reports the current toggle. `!poll off` disables and the loop goes idle (no navigation, no focus theft) until re-enabled or the bridge is restarted. The toggle is runtime-only — set `bridge.poll_enabled: true` in `config.yaml` if you want it on across restarts.
 
@@ -291,8 +291,20 @@ Instead, you tell the bridge about each chat you want to bridge. Two paths:
 Once a chat is paired:
 - **Matrix → Viber** send works immediately (event-driven).
 - **Viber → Matrix** pickup requires `!poll on` (OFF by default because
-  polling steals Viber focus each cycle), or run `!readhere` manually
-  while the chat is open to flush recent messages.
+  polling steals Viber focus each cycle). `!readhere` shows the open chat's
+  recent messages in the control room but doesn't post them to the paired
+  room.
+
+## Tests
+
+The pure-Python parts (state, message ordering, the poll loop and Matrix
+error handling) are tested on any platform; the Windows UI automation itself
+is not.
+
+```
+pip install -r scripts/requirements.txt pytest
+pytest
+```
 
 ## Limits & caveats (read these)
 
