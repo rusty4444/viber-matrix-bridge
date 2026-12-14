@@ -567,11 +567,39 @@ def _find_first_matching(element, needle, depth=0, max_depth=10):
     return None
 
 
+MARKER_LEN = 3
+
+
+def messages_after_marker(messages: list, tail: list[str]) -> list:
+    """Return the messages that come after the previously read ones.
+
+    *tail* holds the texts of the last few messages from the previous read.
+    Matching a single text picked the FIRST bubble with that text, so a chat
+    where the same short reply ("ok", "👍") appears twice re-posted messages
+    that had already been bridged. Matching the run of recent texts, from the
+    newest end, finds the right spot. At the start of the visible list a
+    shorter run is accepted, because older bubbles scroll out of view.
+    """
+    texts = [m.text for m in messages]
+    if not tail:
+        return list(messages)
+    k = len(tail)
+    for i in range(len(texts) - 1, -1, -1):
+        if i + 1 >= k:
+            if texts[i - k + 1:i + 1] == tail:
+                return list(messages[i + 1:])
+        elif texts[:i + 1] == tail[-(i + 1):]:
+            return list(messages[i + 1:])
+    # Marker scrolled off — return all but the oldest half to be safe
+    return list(messages[len(messages) // 2:])
+
+
 class ViberClient:
     def __init__(self, cfg: dict):
         self.cfg = cfg
         self.window = None
-        self._last_seen_per_chat: dict[str, str] = {}   # conversation -> last msg text
+        # conversation -> texts of the last few messages already handed out
+        self._last_seen_per_chat: dict[str, list[str]] = {}
 
     # ---- Attachment ---------------------------------------------------
     def attach(self):
@@ -1523,29 +1551,16 @@ class ViberClient:
                 conversation=name, sender=sender, text=text, outgoing=outgoing
             ))
 
-        last_seen = self._last_seen_per_chat.get(name)
-        if last_seen is None:
+        tail = self._last_seen_per_chat.get(name)
+        if tail is None:
             # First read — treat everything as already seen, only remember marker
             if messages:
-                self._last_seen_per_chat[name] = messages[-1].text
+                self._last_seen_per_chat[name] = [m.text for m in messages[-MARKER_LEN:]]
             return []
 
-        # Return only messages after the last_seen marker
-        new_msgs: list[ViberMessage] = []
-        found = False
-        for m in messages:
-            if not found:
-                if m.text == last_seen:
-                    found = True
-                continue
-            new_msgs.append(m)
-
-        if not found:
-            # Marker scrolled off — return all but the oldest half to be safe
-            new_msgs = messages[len(messages)//2:]
-
-        if new_msgs:
-            self._last_seen_per_chat[name] = new_msgs[-1].text
+        new_msgs = messages_after_marker(messages, tail)
+        if messages:
+            self._last_seen_per_chat[name] = [m.text for m in messages[-MARKER_LEN:]]
         return new_msgs
 
     # ---- Sending ------------------------------------------------------

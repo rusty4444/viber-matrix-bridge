@@ -22,4 +22,4 @@ jobs:
             pip install -r scripts/requirements.txt
           fi
       - run: ruff check .
-      - run: pytest --tb=short || true
+      - run: pytest --tb=short
