@@ -16,10 +16,17 @@ from nio import (
     AsyncClientConfig,
     RoomMessageText,
     RoomCreateResponse,
+    RoomSendResponse,
     MatrixRoom,
 )
 
 log = logging.getLogger("matrix")
+
+
+class MatrixSendError(RuntimeError):
+    """room_send did not succeed. matrix-nio returns an error object (for
+    example a rate limit or a 5xx) instead of raising, so callers must not
+    assume a message was posted just because no exception came back."""
 
 
 class MatrixClient:
@@ -105,6 +112,15 @@ class MatrixClient:
 
     # ---- Event dispatch ----------------------------------------------
     async def _on_event(self, room: MatrixRoom, event: RoomMessageText):
+        # matrix-nio runs callbacks inside sync(); an exception escaping here
+        # ends sync_forever() and with it the whole bridge, so contain it.
+        try:
+            await self._dispatch(room, event)
+        except Exception:
+            log.exception("handling event %s in %s failed",
+                          getattr(event, "event_id", "?"), room.room_id)
+
+    async def _dispatch(self, room: MatrixRoom, event: RoomMessageText):
         # Skip historical events replayed on startup. The initial sync
         # delivers all unprocessed room history — we only want new messages.
         if hasattr(event, "server_timestamp") and \
@@ -145,21 +161,22 @@ class MatrixClient:
         await self._on_msg(room.room_id, event.sender, body)
 
     # ---- Sending ------------------------------------------------------
-    async def send_text(self, room_id: str, body: str):
+    async def _send(self, room_id: str, msgtype: str, body: str):
         assert self.client is not None
-        await self.client.room_send(
+        resp = await self.client.room_send(
             room_id=room_id,
             message_type="m.room.message",
-            content={"msgtype": "m.text", "body": body},
+            content={"msgtype": msgtype, "body": body},
         )
+        if not isinstance(resp, RoomSendResponse):
+            raise MatrixSendError(f"room_send to {room_id} failed: {resp}")
+        return resp
+
+    async def send_text(self, room_id: str, body: str):
+        return await self._send(room_id, "m.text", body)
 
     async def send_notice(self, room_id: str, body: str):
-        assert self.client is not None
-        await self.client.room_send(
-            room_id=room_id,
-            message_type="m.room.message",
-            content={"msgtype": "m.notice", "body": body},
-        )
+        return await self._send(room_id, "m.notice", body)
 
     # ---- Room creation -----------------------------------------------
     async def create_bridge_room(self, viber_name: str) -> str:
